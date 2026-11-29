@@ -162,49 +162,104 @@ def thin(binary: np.ndarray) -> np.ndarray:
 
 
 def trace_paths(skel: np.ndarray) -> list[np.ndarray]:
-    """Decoupe le squelette en polylignes (points (x, y) en pixels)."""
-    S = {(int(y), int(x)) for y, x in np.argwhere(skel)}
-    nb = {
-        (y, x): [(y + dy, x + dx) for dy in (-1, 0, 1) for dx in (-1, 0, 1)
-                 if (dy or dx) and (y + dy, x + dx) in S]
-        for (y, x) in S
-    }
-    nodes = {p for p in S if len(nb[p]) != 2}
-    seen: set[tuple] = set()
-    paths: list[np.ndarray] = []
+    """Trace des polylignes continues en appariant les branches par tangente.
 
-    def walk(a, b):
-        path = [a, b]
-        seen.add((a, b))
-        seen.add((b, a))
-        prev, cur = a, b
-        while cur not in nodes:
-            nxt = [r for r in nb[cur] if r != prev and (cur, r) not in seen]
-            if not nxt:
+    Aux croisements, les deux bras les plus opposés sont prolongés ensemble.
+    Dans un embranchement impair, un bras reste une branche distincte et les
+    autres sont appariés. Les pixels diagonaux ne créent pas de raccourci si
+    une connexion orthogonale équivalente existe.
+    """
+    S = {(int(y), int(x)) for y, x in np.argwhere(skel)}
+    if len(S) < 2:
+        return []
+
+    def edge(a, b):
+        return (a, b) if a < b else (b, a)
+
+    nb = {}
+    for y, x in S:
+        p = (y, x)
+        neighbors = []
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                if not (dy or dx):
+                    continue
+                q = (y + dy, x + dx)
+                if q not in S:
+                    continue
+                # Avoid diagonal shortcuts across an existing orthogonal link.
+                if dy and dx and ((y + dy, x) in S or (y, x + dx) in S):
+                    continue
+                neighbors.append(q)
+        nb[p] = sorted(neighbors)
+
+    def best_pairing(p, arms):
+        """Return minimum-turn local pairs; odd degree leaves one arm open."""
+        def solve(items):
+            if not items:
+                return 0.0, []
+            first = items[0]
+            best = (float("inf"), None)
+
+            # For odd degree, consider leaving this arm unmatched.
+            if len(items) % 2:
+                cost, pairs = solve(items[1:])
+                best = (cost, pairs)
+
+            uy, ux = first[0] - p[0], first[1] - p[1]
+            un = math.hypot(uy, ux)
+            for i in range(1, len(items)):
+                other = items[i]
+                vy, vx = other[0] - p[0], other[1] - p[1]
+                vn = math.hypot(vy, vx)
+                dot = (uy * vy + ux * vx) / (un * vn)
+                # Opposing outward vectors (a straight continuation) cost 0.
+                turn_cost = 1.0 + max(-1.0, min(1.0, dot))
+                remaining = items[1:i] + items[i + 1:]
+                rest_cost, rest_pairs = solve(remaining)
+                candidate = (turn_cost + rest_cost, [(first, other), *rest_pairs])
+                if candidate[0] < best[0] - 1e-12:
+                    best = candidate
+            return best
+
+        return solve(arms)[1] or []
+
+    partner = {p: {} for p in S}
+    for p in sorted(S):
+        for a, b in best_pairing(p, nb[p]):
+            partner[p][a] = b
+            partner[p][b] = a
+
+    used = set()
+
+    def walk(start, first):
+        path = [start, first]
+        used.add(edge(start, first))
+        prev, cur = start, first
+        while True:
+            nxt = partner[cur].get(prev)
+            if nxt is None or edge(cur, nxt) in used:
                 break
-            r = nxt[0]
-            seen.add((cur, r))
-            seen.add((r, cur))
-            path.append(r)
-            prev, cur = cur, r
+            used.add(edge(cur, nxt))
+            path.append(nxt)
+            prev, cur = cur, nxt
         return path
 
-    for p in sorted(nodes):
-        for q in nb[p]:
-            if (p, q) not in seen:
-                paths.append(walk(p, q))
+    paths = []
+    # Start at open ends and at unpaired branches, then follow tangent pairs.
     for p in sorted(S):
-        if len(nb[p]) == 2:
-            for q in nb[p]:
-                if (p, q) not in seen:
-                    paths.append(walk(p, q))
+        for q in nb[p]:
+            if q not in partner[p] and edge(p, q) not in used:
+                paths.append(walk(p, q))
 
-    out = []
-    for path in paths:
-        if len(path) < 2:
-            continue
-        out.append(np.array([(x, y) for y, x in path], np.float64))
-    return out
+    # Consume any remaining closed loops.
+    all_edges = sorted({edge(p, q) for p in S for q in nb[p]})
+    for a, b in all_edges:
+        if edge(a, b) not in used:
+            paths.append(walk(a, b))
+
+    return [np.array([(x, y) for y, x in path], np.float64)
+            for path in paths if len(path) >= 2]
 
 
 def vectorize_strokes(img: np.ndarray, threshold: float, min_len: float,

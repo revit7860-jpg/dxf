@@ -252,11 +252,17 @@ def auto_sigma(gray, mask, diam):
     return max(1.5, (0.0035 + t * (0.010 - 0.0035)) * diam)
 
 
-def valley_paths(img_cv, mask, sigma=None):
+def valley_paths(img_cv, mask, sigma=None, weak_ratio=0.25, strong_ratio=0.55,
+                 min_len_ratio=0.06, max_extension_ratio=0.02,
+                 max_extension_px=12.0):
     """Chemins (en pixels) des creux sombres a l'interieur de l'objet."""
     gray = cv2.cvtColor(img_cv[:, :, :3], cv2.COLOR_BGR2GRAY) if img_cv.ndim == 3 else img_cv
     gray = gray.astype(np.float32)
     ys, xs = np.where(mask > 0)
+    if xs.size == 0:
+        return [], 0.0
+    if not 0.0 < weak_ratio < strong_ratio:
+        raise ValueError("weak_ratio doit etre positif et inferieur a strong_ratio")
     diam = float(max(xs.max() - xs.min(), ys.max() - ys.min()) + 1)
     s = float(sigma) if sigma else auto_sigma(gray, mask, diam)
     b = cv2.GaussianBlur(gray, (0, 0), s)
@@ -274,18 +280,22 @@ def valley_paths(img_cv, mask, sigma=None):
     if ref <= 0:
         return [], diam
     v /= ref
-    weak = (v > 0.25).astype(np.uint8)
-    strong = v > 0.55
+    weak = (v > weak_ratio).astype(np.uint8)
+    strong = v > strong_ratio
     n, lab = cv2.connectedComponents(weak, connectivity=8)
     keep = np.zeros(n, bool)
     keep[np.unique(lab[strong])] = True
     keep[0] = False
     binary = keep[lab].astype(np.uint8)
-    skel = prune_redundant(core.thin(binary))
+    # La GUI applique deja prune_redundant via core.thin lorsque l'option
+    # "Lignes continues" est active : ne pas elaguer une seconde fois ici.
+    skel = core.thin(binary)
     paths = core.trace_paths(skel)
-    min_len = 0.06 * diam
+    min_len = max(1.0, min_len_ratio * diam)
     dt = cv2.distanceTransform((mask > 0).astype(np.uint8), cv2.DIST_L2, 3)
-    max_ext = 0.08 * diam
+    max_ext = max(0.0, max_extension_ratio * diam)
+    if max_extension_px is not None:
+        max_ext = min(max_ext, max(0.0, float(max_extension_px)))
     out = []
     for p in paths:
         p = np.asarray(p, float)
