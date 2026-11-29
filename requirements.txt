@@ -1,0 +1,5 @@
+opencv-python
+numpy
+ezdxf
+pillow
+tkinterdnd2
